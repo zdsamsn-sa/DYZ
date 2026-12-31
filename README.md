@@ -1,37 +1,50 @@
 # @yzaws_bot 农场每日任务（GitHub Actions 版）
 
-在 GitHub Actions 上跑，不走 Muse、不耗 token、不弹审批卡、不用反复扫码。
+在 GitHub Actions 上自动跑 @yzaws_bot（小姨子-蜜桃酱）的农场：签到、收菜、施肥、购种、播种、偷菜。
 
-## 它每天做什么
+## 每轮做什么
 
-1. MTProto 登录（Telethon 会话，存在 Secrets 里）
-2. 给 @yzaws_bot 发 `/checkin` 签到（小程序里没有签到接口，签到就是机器人命令）
-3. RequestWebView 现场生成新鲜 initData（小程序鉴权，不依赖网页版会话）
-4. 调 `https://cd.sd` 后端接口：`state` → `harvest-all` 收菜 → `plant` 重种空地 → `visit` / `steal` 循环偷菜直到次数用完
-5. 打印汇总；全程不购买、不充值
+1. Telethon（MTProto）登录，给机器人发 `/checkin` 签到（送 1-5GB 流量 + 1-3 袋肥料）
+2. RequestWebView 现场生成 initData，再 GET `https://cd.sd/farm-game` 建会话（拿 Cookie 和 CSRF token）
+3. `harvest-all` 一键收菜
+4. 施肥：用签到送的肥料给生长中的地块减 2 小时，能催熟就立刻再收一次
+5. 购种：有空地但没种子时，从小程序商店用流量兑换种子（只买“收获 GB > 单价 GB”的，受单轮预算和保底余额限制）
+6. 播种：按 `FARM_CROP` 选作物种满空地
+7. 偷菜：逛邻居，跳过保护中 / 已偷过 / 被偷光的地块，进一家偷光再换一家，直到 5 次用完
+8. 算下次成熟时间；配了 `WORKFLOW_PAT` 时自动改写 workflow 的成熟定时
 
-接口契约实测自 `https://cd.sd/js/farm-game.js`（2026-10-27），见 `farm_daily.py` 顶部的注释。
+## 2026-12-31 修复了什么
 
-## 部署步骤
+- 后端加了 CSRF：不先建会话直接 POST 会报 `CSRF 校验失败`，现在先 GET 小程序页拿 Cookie 和 token，失败自动重建一次
+- 签到从 12 月下旬起不再送种子，种子只能在商店用流量兑换；旧脚本不会购种，所以地一直空着。新增自动购种
+- 播种接口现在必须传 `cropId`（露珠青莲 `dew_lotus` 8h 收 2.5GB / 月华宝莲 `lotus` 20h 收 5GB），种子数量改看 `seedBag`
+- 新增自动施肥（`/farm/api/fertilize`），肥料不再闲置
+- 偷菜跳过 🛡️ 保护中的地块，连续 6 家没菜才收工（旧版 2 家就停，导致 5 次偷菜一次没用）
+- 后端返回非 2xx 时也读取 JSON 里的错误信息，不再直接抛 HTTP 异常
+- workflow：加并发锁、超时、23:15 第二次兜底，actions 升级到 Node 24 版本
 
-1. 新建一个 GitHub 仓库（公开或私有都行，私有更稳妥），把 `farm_daily.py` 放到仓库根目录，
-   把 `farm-daily.yml` 放到 `.github/workflows/farm-daily.yml`。
-2. 在仓库 Settings → Secrets and variables → Actions 里加三个 Secrets：
-   - `TG_API_ID`
-   - `TG_API_HASH`
-   - `TG_SESSION_STRING`
-3.  done。每天 11:15 北京时间自动跑；想手动跑就去 Actions 页点 Run workflow。
+## 部署
 
-## 三个 Secrets 怎么来
+Settings → Secrets and variables → Actions 里配：
 
-### TG_API_ID / TG_API_HASH
+| Secret | 必填 | 说明 |
+| --- | --- | --- |
+| `TG_API_ID` / `TG_API_HASH` | 是 | https://my.telegram.org/apps 创建应用得到 |
+| `TG_SESSION_STRING` | 是 | 下面脚本导出的 Telethon 会话 |
+| `WORKFLOW_PAT` | 否 | fine-grained token，只选本仓库，Contents + Workflows 读写；配了才会按成熟时间自动加跑 |
 
-去 https://my.telegram.org/apps 登录后创建应用（之前给 Telethon 导出用过的那套就能用），
-把 api_id（数字）和 api_hash（字符串）分别贴进 Secrets。
+可调参数在 `.github/workflows/farm-daily.yml` 的 `env` 里：
 
-### TG_SESSION_STRING（关键的一步，跑一次就行）
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `FARM_CROP` | `auto` | `auto`：有 WORKFLOW_PAT 时种露珠青莲，否则种月华宝莲；也可写死 `dew_lotus` / `lotus` |
+| `FARM_FERTILIZE` | `1` | 自动施肥 |
+| `FARM_BUY_SEEDS` | `1` | 自动购种（花可用流量） |
+| `FARM_BUY_MAX_GB` | `10` | 每轮购种最多花多少 GB |
+| `FARM_MIN_BALANCE_GB` | `20` | 购种后至少保留的可用流量 |
+| `FARM_DEBUG` | 关 | 设 `1` 打印接口原始返回 |
 
-在任意一台有 Python 的机器上跑下面这段，首次会问手机号和验证码，登录成功后打印一串字符：
+### 导出 TG_SESSION_STRING（跑一次就行）
 
 ```python
 import asyncio
@@ -44,33 +57,22 @@ API_HASH = input("api_hash: ").strip()
 async def main():
     async with TelegramClient(StringSession(), API_ID, API_HASH) as c:
         await c.start()
-        print("TG_SESSION_STRING:")
         print(c.session.save())
 
 asyncio.run(main())
 ```
 
-把打印出的字符串完整贴进 Secrets 的 `TG_SESSION_STRING`。
-
-**安全红线：这三个值绝不要提交进仓库、不要贴到聊天记录、不要写进代码文件。**
-只放 Secrets。贴完后本地那段输出就可以删了。
+**这几个值只放 Secrets，不要提交进仓库或贴到聊天里。**
 
 ## 运行时间
 
-- 定时：`15 3 * * *`（UTC），即每天 11:15 北京时间。
-- GitHub Actions 免费账号每月 2000 分钟额度，这个脚本一次跑 1 分钟左右，绰绰有余。
+- 每天 11:15 和 23:15 北京时间各一轮（GitHub 定时经常晚几小时）
+- 配了 WORKFLOW_PAT 时，每轮跑完把“下次成熟”那行 cron 改成成熟后 2 分钟
+- 也可以在 Actions 页点 Run workflow 手动跑
 
-## 调试
+## 常见问题
 
-- 首次跑建议在 workflow 里临时加 `FARM_DEBUG: "1"`，日志里会打印原始 state/visit 返回，确认字段无误后删掉。
-- 常见失败：
-  - `state 失败`：initData 失效（正常情况下每轮现场生成，不会过期；如果出现，先看 Actions 日志里的具体 error）。
-  - 机器人 120 秒未回复：Telegram 侧抖动，第二天定时跑会自动重试，也可手动 Run workflow。
-  - `RequestWebView 返回里没有 tgWebAppData`：MTProto 会话失效，需要重新导一次 `TG_SESSION_STRING`。
-- 如果游戏后端改了接口（路径/字段变了），脚本会明确报错，不会静默编造数据——按报错和 `farm-game.js` 的最新内容对照改。
-
-## 和原来 Muse 定时任务的关系
-
-这套跑通后，原来的 `telegram-yzaws-daily`（每天 11:15 的 Muse 定时任务）就可以停了，
-避免两边同一天重复执行（签到、偷菜次数都是按天算的，重复跑第二次会直接提示已用完，不会多扣，
-但没必要浪费一次运行）。
+- `CSRF 校验失败`：会自动重建会话重试；还失败说明后端又改了，开 `FARM_DEBUG` 看返回
+- `RequestWebView 返回里没有 tgWebAppData`：Telegram 会话失效，重新导出 `TG_SESSION_STRING`
+- `购种：… 不划算，跳过`：种子涨价到超过收获量时自动停买
+- `跳过更新成熟定时`：没配 `WORKFLOW_PAT`，只靠每日两轮兜底
